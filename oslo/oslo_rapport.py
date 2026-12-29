@@ -44,6 +44,57 @@ def merkelapp(andel):
         return ""
     return ", uvanlig mye" if andel <= 0.03 else ", mer enn vanlig" if andel <= 0.10 else ", vanlig"
 
+def snitt(k, i, n):
+    return sum(k[i - n + 1:i + 1]) / n
+
+def nadde_snittet(k, i):
+    """Kursen gikk ned til 50-dagers snittet denne dagen, mens den lange trenden var opp."""
+    s50 = snitt(k, i, 50)
+    return k[i] <= s50 < k[i - 1] and s50 > snitt(k, i, 200)
+
+def varsel(serie):
+    """(utløst, nivå, avstand, trend opp) for siste dag. Varsler bare første gang på 20 handelsdager."""
+    k = [x for _, x in serie]
+    i = len(k) - 1
+    if len(k) < 222:
+        return None
+    s50 = snitt(k, i, 50)
+    utlost = nadde_snittet(k, i) and not any(nadde_snittet(k, j) for j in range(i - 20, i))
+    return utlost, s50, s50 / k[i] - 1, s50 > snitt(k, i, 200)
+
+def lag_varsler(liste, serier, dag, ms, regnskap):
+    """(linjer til rapporten, egne varselmeldinger) for aksjene på varslingslisten."""
+    navn = {a["symbol"]: a["navn"] for a in liste["aksjer"]}
+    linjer, egne = [], []
+    for symbol in liste.get("varsler", []):
+        s, n = serier.get(symbol), navn.get(symbol, symbol)
+        v = varsel(s) if s and s[-1][0] == dag else None
+        if v is None:
+            linjer.append(f"👀 {n}: kunne ikke sjekke varselet i dag.")
+            continue
+        utlost, niva, avstand, opp = v
+        if utlost:
+            linjer.append(f"🔔 {n}: varselet er utløst, se egen melding.")
+            m = [f"🔔 {n} har nådd varslingsnivået", "",
+                 f"Kursen endte på {f.tall(s[-1][1])} kr. Snittet for de siste 50 dagene er {f.tall(niva)} kr.",
+                 "Aksjen har altså falt tilbake, mens den lange trenden fortsatt er opp."]
+            if any(x[1] == n for x in ms or []):
+                m.append("⚠️ Det har kommet nytt fra selskapet. Les det først, for fallet kan ha en god grunn.")
+            elif ms is None:
+                m.append("⚠️ Fikk ikke sjekket børsmeldingene. Se newsweb.oslobors.no først.")
+            else:
+                m.append("Ingen nye børsmeldinger fra selskapet.")
+            if n in regnskap and (regnskap[n] - dag).days <= 14:
+                m.append(f"⚠️ Regnskapet kommer {f.dato(regnskap[n])}. Kursen kan svinge mye da.")
+            egne.append("\n".join(m + ["", "Dette er et tegn på at det er verdt å se nærmere, ikke et råd om å kjøpe. Kursen kan falle videre."]))
+        elif not opp:
+            linjer.append(f"👀 {n}: venter. Den lange trenden er ikke opp, så varselet er på pause.")
+        elif avstand < 0:
+            linjer.append(f"👀 {n}: venter. Varsler ved ca. {f.tall(niva)} kr, {f.tall(-avstand * 100, 1)} % under dagens kurs.")
+        else:
+            linjer.append(f"👀 {n}: venter. Kursen er allerede under nivået på ca. {f.tall(niva)} kr, og må først opp igjen.")
+    return linjer, egne
+
 def velg_ord(dag, ms, uvanlige, regnskap):
     for kat in ORD_NYHET:
         if any(kat in m[3] for m in ms or []):
@@ -54,7 +105,7 @@ def velg_ord(dag, ms, uvanlige, regnskap):
         return "Kvartalsrapport", ORD["Kvartalsrapport"]
     return list(ORD.items())[dag.toordinal() % len(ORD)]
 
-def lag(liste, serier, indeks, ms, regnskap):
+def lag(liste, serier, indeks, ms, regnskap, varsellinjer=()):
     dag = max(s[-1][0] for s in serier.values())
     linjer, uvanlige, bidrag = [], [], []
     start = na = i_gar = 0.0
@@ -97,7 +148,7 @@ def lag(liste, serier, indeks, ms, regnskap):
         ut += [f"💼 Lekeporteføljen: {f.tall(na, 0)} kr", f"I dag {f.kr(na - i_gar)} · siden start {f.kr(na - start)}"]
         if indeks:
             bors = indeks[-1][1] / liste["startindeks"] - 1
-            p = round((egen - bors) * 100, 1)
+            p = round(round(egen * 100, 1) - round(bors * 100, 1), 1)
             ut.append(f"Siden start: du {f.pst(egen)}, børsen {f.pst(bors)}. " + ("Dere ligger likt." if p == 0 else
                       f"Du ligger {f.tall(abs(p), 1)} prosentpoeng {'foran' if p > 0 else 'bak'}."))
         best, verst = max(bidrag), min(bidrag)
@@ -109,6 +160,7 @@ def lag(liste, serier, indeks, ms, regnskap):
         ut.append("💼 Lekeporteføljen vises ikke, fordi en kurs mangler.")
     ut += ["", "📰 Nytt fra selskapene siden børsen stengte sist", *f.vis_meldinger(ms), ""]
     ut += f.vis_regnskap(regnskap, dag, len(liste["aksjer"]))
+    ut += varsellinjer
     o, forklaring = velg_ord(dag, ms, uvanlige, regnskap)
     ut += ["", f"📚 {o}: {forklaring}", "", "Øving med lekepenger, ikke råd om å kjøpe eller selge. Utbytte og gebyrer er ikke regnet med."]
     return dag, "\n".join(ut)
@@ -133,13 +185,16 @@ def main():
         indeks = f.hent(INDEKS)
     except RuntimeError:
         indeks = None
-    dag, tekst = lag(liste, serier, indeks, f.meldinger(liste, f.forrige_slutt(na), na), f.neste_regnskap(liste, na.date()))
+    ms, regnskap = f.meldinger(liste, f.forrige_slutt(na), na), f.neste_regnskap(liste, na.date())
+    linjer, egne = lag_varsler(liste, serier, max(s[-1][0] for s in serier.values()), ms, regnskap)
+    dag, tekst = lag(liste, serier, indeks, ms, regnskap, linjer)
     if "--send" not in sys.argv:
-        print(tekst)
+        print("\n\n".join([*egne, tekst]))
     elif dag != na.date() and "--alltid" not in sys.argv:
         print("Ingen handel på Oslo Børs i dag, sender ingenting.")
     else:
-        f.send(tekst)
+        for t in [*egne, tekst]:
+            f.send(t)
         print("Rapporten er sendt.")
 
 if __name__ == "__main__":
