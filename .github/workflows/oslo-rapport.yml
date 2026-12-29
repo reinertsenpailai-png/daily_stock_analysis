@@ -1,0 +1,29 @@
+name: Oslo-rapport
+
+on:
+  schedule:
+    - cron: '7 16 * * 1-5'   # 17:07 norsk vintertid, 18:07 sommertid, etter at Oslo Børs har stengt
+  workflow_dispatch:
+    inputs:
+      alltid:
+        description: Send selv om børsen er stengt i dag
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  rapport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: oslo
+      - name: Lag og send rapporten
+        env:
+          OSLO_LISTE: ${{ secrets.OSLO_LISTE }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 oslo/oslo_rapport.py --send ${{ inputs.alltid && '--alltid' || '' }}
