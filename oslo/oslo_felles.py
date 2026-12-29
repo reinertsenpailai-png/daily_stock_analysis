@@ -203,7 +203,20 @@ def vent_til(klokke):
 def valgt_ventetid(argv):
     return argv[argv.index("--vent") + 1] if "--vent" in argv else None
 
+def del_opp(tekst, maks=4000):
+    """Telegram tar høyst 4096 tegn per melding. Del ved linjeskift."""
+    deler = [""]
+    for linje in tekst.split("\n"):
+        if len(deler[-1]) + len(linje) + 1 > maks:
+            deler.append("")
+        deler[-1] += linje + "\n"
+    return [d.strip() for d in deler if d.strip()]
+
 def send(tekst):
+    for d in del_opp(tekst):
+        send_en(d)
+
+def send_en(tekst):
     token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
     data = urllib.parse.urlencode({"chat_id": chat, "text": tekst, "disable_web_page_preview": "true"}).encode()
     try:

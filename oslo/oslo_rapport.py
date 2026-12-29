@@ -5,7 +5,7 @@ Uten --send vises rapporten bare på skjermen. --send krever TELEGRAM_BOT_TOKEN 
 --alltid sender også når det ikke har vært handel i dag. --vent 17:00 venter til klokkeslettet først.
 """
 import datetime as dt, sys
-import oslo_felles as f
+import oslo_felles as f, oslo_rsi
 
 INDEKS = "OSEBX.OL"
 ORD = {
@@ -187,6 +187,11 @@ def main():
         indeks = None
     ms, regnskap = f.meldinger(liste, f.forrige_slutt(na), na), f.neste_regnskap(liste, na.date())
     linjer, egne = lag_varsler(liste, serier, max(s[-1][0] for s in serier.values()), ms, regnskap)
+    try:
+        linjer += oslo_rsi.linjer(*oslo_rsi.hent_alle(), max(s[-1][0] for s in serier.values()))
+    except Exception as e:
+        print("RSI-sjekken feilet:", type(e).__name__)
+        linjer += ["", "⚠️ RSI-sjekken av børsen virket ikke i dag."]
     dag, tekst = lag(liste, serier, indeks, ms, regnskap, linjer)
     if "--send" not in sys.argv:
         print("\n\n".join([*egne, tekst]))
