@@ -2,11 +2,12 @@ name: Oslo-rapport
 
 on:
   schedule:
-    - cron: '7 16 * * 1-5'   # 17:07 norsk vintertid, 18:07 sommertid, etter at Oslo Børs har stengt
+    - cron: '23 15 * * 1-5'   # norsk tid, starter tidlig fordi GitHub kan være over en time forsinket
+      timezone: 'Europe/Oslo'
   workflow_dispatch:
     inputs:
       alltid:
-        description: Send selv om børsen er stengt i dag
+        description: Send med én gang, også når børsen er stengt
         type: boolean
         default: true
 
@@ -16,7 +17,7 @@ permissions:
 jobs:
   rapport:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,4 +27,4 @@ jobs:
           OSLO_LISTE: ${{ secrets.OSLO_LISTE }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python3 oslo/oslo_rapport.py --send ${{ inputs.alltid && '--alltid' || '' }}
+        run: python3 oslo/oslo_rapport.py --send ${{ inputs.alltid && '--alltid' || '--vent 17:00' }}

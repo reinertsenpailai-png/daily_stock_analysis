@@ -1,135 +1,145 @@
-"""Daglig Oslo Børs-rapport på enkelt norsk, sendt til Telegram. Bare lekepenger, ingen handel.
+"""Kveldsrapport for Oslo Børs på enkelt norsk, sendt til Telegram. Bare lekepenger, ingen handel.
 
 Listen leses fra OSLO_LISTE (JSON) eller oslo_liste.json ved siden av denne filen.
 Uten --send vises rapporten bare på skjermen. --send krever TELEGRAM_BOT_TOKEN og TELEGRAM_CHAT_ID.
+--alltid sender også når det ikke har vært handel i dag. --vent 17:00 venter til klokkeslettet først.
 """
-import datetime as dt, json, os, pathlib, sys, time, urllib.error, urllib.parse, urllib.request
-from zoneinfo import ZoneInfo
+import datetime as dt, sys
+import oslo_felles as f
 
-OSLO = ZoneInfo("Europe/Oslo")
 INDEKS = "OSEBX.OL"
-UKEDAG = "mandag tirsdag onsdag torsdag fredag lørdag søndag".split()
-MND = "januar februar mars april mai juni juli august september oktober november desember".split()
-ORD = [
-    ("Sluttkurs", "Prisen på én aksje da børsen stengte for dagen."),
-    ("OSEBX", "Hovedindeksen. Den viser hvordan Oslo Børs har gått samlet."),
-    ("Utbytte", "Penger selskapet betaler ut til eierne. Eier du 100 aksjer og utbyttet er 2 kr, får du 200 kr før skatt."),
-    ("P/E", "Prisen på aksjen delt på det selskapet tjener per aksje i året. P/E 15 betyr at du betaler 15 kr for hver krone i årlig overskudd."),
-    ("Kurtasje", "Gebyret du betaler for å kjøpe eller selge. Handler du ofte, spiser det av gevinsten."),
-    ("Spredning", "Å fordele pengene på flere selskaper, så ett dårlig selskap ikke ødelegger alt."),
-    ("Omsetning", "Alt selskapet har solgt for, før kostnadene er trukket fra."),
-    ("Resultat", "Det selskapet sitter igjen med når kostnadene er betalt."),
-    ("Kvartalsrapport", "Regnskapet selskapet legger fram fire ganger i året. Kursen kan svinge mye den dagen."),
-    ("Volatilitet", "Hvor mye kursen svinger. Store svingninger betyr større risiko på kort sikt."),
-]
+ORD = {
+    "Sluttkurs": "Prisen på én aksje da børsen stengte for dagen.",
+    "OSEBX": "Hovedindeksen. Den viser hvordan Oslo Børs har gått samlet.",
+    "Utbytte": "Penger selskapet betaler ut til eierne. Eier du 100 aksjer og utbyttet er 2 kr, får du 200 kr før skatt.",
+    "P/E": "Prisen på aksjen delt på det selskapet tjener per aksje i året. P/E 15 betyr at du betaler 15 kr for hver krone i årlig overskudd.",
+    "Kurtasje": "Gebyret du betaler for å kjøpe eller selge. Handler du ofte, spiser det av gevinsten.",
+    "Spredning": "Å fordele pengene på flere selskaper, så ett dårlig selskap ikke ødelegger alt.",
+    "Omsetning": "Alt selskapet har solgt for, før kostnadene er trukket fra.",
+    "Resultat": "Det selskapet sitter igjen med når kostnadene er betalt.",
+    "Kvartalsrapport": "Regnskapet selskapet legger fram fire ganger i året. Kursen kan svinge mye den dagen.",
+    "Volatilitet": "Hvor mye kursen svinger. Store svingninger betyr større risiko på kort sikt.",
+    "Prosentpoeng": "Forskjellen mellom to prosenttall. Går du opp 3 % og børsen 2 %, ligger du 1 prosentpoeng foran.",
+}
+# Ord som bare vises når dagens nyheter handler om dem.
+ORD_NYHET = {
+    "EKS.DATO": ("Ex-dato", "Kjøper du aksjen fra og med denne dagen, får du ikke det neste utbyttet. Kursen faller ofte omtrent like mye som utbyttet."),
+    "HALVÅRSRAPPORT": ("Kvartalsrapport", ORD["Kvartalsrapport"]),
+    "INNSIDEINFORMASJON": ("Innsideinformasjon", "Viktige nyheter som kan flytte kursen. Selskapet må dele dem med alle samtidig, så ingen får et forsprang."),
+    "UTSTEDERS MELDEPLIKT VED HANDEL I EGNE AKSJER": ("Tilbakekjøp", "Selskapet kjøper sine egne aksjer. Slettes de etterpå, eier hver gjenværende aksje litt mer av selskapet."),
+    "MELDEPLIKTIG HANDEL FOR PRIMÆRINNSIDERE": ("Primærinnsider", "En i ledelsen eller styret. De må melde fra offentlig når de handler aksjer i eget selskap."),
+    "FLAGGING": ("Flagging", "En eier må melde fra når andelen passerer visse grenser, for eksempel 5 eller 10 % av selskapet."),
+}
 
-def hent(symbol):
-    """Sluttkurser som [(dato, kurs)], eldste først."""
-    feil = None
-    for forsok in range(3):
-        for vert in ("query1", "query2"):
-            url = f"https://{vert}.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?range=3mo&interval=1d"
-            try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as r:
-                    res = json.load(r)["chart"]["result"][0]
-                serie = {}
-                for t, k in zip(res["timestamp"], res["indicators"]["quote"][0]["close"]):
-                    if k is not None:
-                        serie[dt.datetime.fromtimestamp(t, OSLO).date()] = k
-                # Yahoo legger ofte siste handelsdag bare i meta, med tom sluttkurs i serien.
-                m = res["meta"]
-                if m.get("regularMarketPrice") and m.get("regularMarketTime"):
-                    serie[dt.datetime.fromtimestamp(m["regularMarketTime"], OSLO).date()] = m["regularMarketPrice"]
-                if len(serie) < 2:
-                    raise ValueError("for få kurser")
-                return sorted(serie.items())
-            except (urllib.error.URLError, OSError, KeyError, TypeError, IndexError, ValueError) as e:
-                feil = type(e).__name__
-        time.sleep(3 * (forsok + 1))
-    raise RuntimeError(f"{symbol}: {feil}")
+def endring(serie):
+    return serie[-1][1] / serie[-2][1] - 1 if len(serie) > 1 else None
 
-def endring(serie, dager):
-    return serie[-1][1] / serie[-1 - dager][1] - 1 if len(serie) > dager else None
+def hvor_uvanlig(serie):
+    """Andelen av årets andre handelsdager som hadde minst like stor bevegelse som den siste."""
+    b = [abs(ny / gammel - 1) for (_, gammel), (_, ny) in zip(serie, serie[1:])]
+    return sum(x >= b[-1] for x in b[:-1]) / len(b[:-1]) if len(b) > 100 else None
 
-def tall(x, des=2):
-    return f"{x:,.{des}f}".replace(",", " ").replace(".", ",")
+def merkelapp(andel):
+    if andel is None:
+        return ""
+    return ", uvanlig mye" if andel <= 0.03 else ", mer enn vanlig" if andel <= 0.10 else ", vanlig"
 
-def pst(x):
-    if x is None:
-        return "–"
-    x = round(x * 100, 1) + 0.0
-    return ("+" if x > 0 else "−" if x < 0 else "") + tall(abs(x), 1) + " %"
+def velg_ord(dag, ms, uvanlige, regnskap):
+    for kat in ORD_NYHET:
+        if any(kat in m[3] for m in ms or []):
+            return ORD_NYHET[kat]
+    if uvanlige:
+        return "Volatilitet", ORD["Volatilitet"]
+    if any((d - dag).days <= 7 for d in regnskap.values()):
+        return "Kvartalsrapport", ORD["Kvartalsrapport"]
+    return list(ORD.items())[dag.toordinal() % len(ORD)]
 
-def lag(liste, serier, indeks):
+def lag(liste, serier, indeks, ms, regnskap):
     dag = max(s[-1][0] for s in serier.values())
-    ut = [f"🇳🇴 Oslo Børs, {UKEDAG[dag.weekday()]} {dag.day}. {MND[dag.month - 1]}", ""]
-    start = na = 0.0
-    dagens = []
+    linjer, uvanlige, bidrag = [], [], []
+    start = na = i_gar = 0.0
     for a in liste["aksjer"]:
         s = serier.get(a["symbol"])
         if not s:
-            ut += [f"⚠️ {a['navn']}: fant ingen kurs i dag", ""]
+            linjer.append(f"⚠️ {a['navn']}: fant ingen kurs i dag")
             continue
-        d = endring(s, 1)
-        dagens.append((d, a["navn"]))
+        kurs, fersk = s[-1][1], s[-1][0] == dag
+        d = endring(s) if fersk else 0.0
+        andel = hvor_uvanlig(s) if fersk else None
+        if andel is not None and andel <= 0.03:
+            uvanlige.append(a["navn"])
         merke = "🟢" if round(d, 3) > 0 else "🔴" if round(d, 3) < 0 else "⚪"
-        gammel = "" if s[-1][0] == dag else f" (kurs fra {s[-1][0].day}. {MND[s[-1][0].month - 1]})"
-        ut += [f"{merke} {a['navn']}: {tall(s[-1][1])} kr{gammel}",
-               f"I dag {pst(d)} · uke {pst(endring(s, 5))} · måned {pst(endring(s, 21))}", ""]
+        hva = f"{f.pst(d)}{merkelapp(andel)}" if fersk else f"ingen handel i dag, kurs fra {s[-1][0].day}. {f.MND[s[-1][0].month - 1]}"
+        linjer.append(f"{merke} {a['navn']} {f.tall(kurs)} kr ({hva})")
         start += a["antall"] * a["startkurs"]
-        na += a["antall"] * s[-1][1]
-    if len(dagens) == len(liste["aksjer"]):
-        diff, egen = na - start, na / start - 1
-        ut += ["💼 Lekeporteføljen", f"Verdi nå: {tall(na, 0)} kr. Du startet med {tall(start, 0)} kr.",
-               f"{'Pluss' if diff > 0 else 'Minus'} {tall(abs(diff), 0)} kr ({pst(egen)}) siden start." if round(diff) else "Ingen endring siden start."]
+        na += a["antall"] * kurs
+        i_gar += a["antall"] * (s[-2][1] if fersk else kurs)
+        bidrag.append((a["antall"] * (kurs - a["startkurs"]), a["navn"]))
+
+    kort = []
+    if indeks and indeks[-1][0] == dag:
+        e = round(endring(indeks) * 100, 1)
+        kort.append(f"Børsen {'steg' if e > 0 else 'falt'} {f.tall(abs(e), 1)} %." if e else "Børsen endte omtrent uendret.")
+    if uvanlige:
+        kort.append(f"Uvanlig stor bevegelse i {f.og(uvanlige)}.")
+        med = [n for n in uvanlige if any(m[1] == n for m in ms or [])]
+        uten = [n for n in uvanlige if n not in med]
+        if med:
+            kort.append(f"Det har kommet nytt fra {f.og(med)}, se under.")
+        if uten and ms is not None:
+            kort.append(f"Ingen børsmelding fra {f.og(uten)}, så årsaken er ikke klar.")
+    else:
+        kort.append("Ingen uvanlige bevegelser i aksjene dine.")
+    ut = [f"🇳🇴 Oslo Børs, {f.dato(dag)}", "", "🔎 Kort sagt: " + " ".join(kort), "", *linjer, ""]
+
+    if len(bidrag) == len(liste["aksjer"]):
+        egen = na / start - 1
+        ut += [f"💼 Lekeporteføljen: {f.tall(na, 0)} kr", f"I dag {f.kr(na - i_gar)} · siden start {f.kr(na - start)}"]
         if indeks:
             bors = indeks[-1][1] / liste["startindeks"] - 1
-            f = round((egen - bors) * 100, 1)
-            dom = "Du ligger likt med børsen." if f == 0 else f"Du ligger {tall(abs(f), 1)} prosentpoeng {'foran' if f > 0 else 'bak'} børsen."
-            ut += [f"Børsen samlet (OSEBX): {pst(bors)} i samme tid.", dom]
-        ut.append("")
+            p = round((egen - bors) * 100, 1)
+            ut.append(f"Siden start: du {f.pst(egen)}, børsen {f.pst(bors)}. " + ("Dere ligger likt." if p == 0 else
+                      f"Du ligger {f.tall(abs(p), 1)} prosentpoeng {'foran' if p > 0 else 'bak'}."))
+        best, verst = max(bidrag), min(bidrag)
+        if round(best[0]) > 0:
+            ut.append(f"Hjulpet mest: {best[1]} ({f.kr(best[0])})")
+        if round(verst[0]) < 0:
+            ut.append(f"Trukket mest ned: {verst[1]} ({f.kr(verst[0])})")
     else:
-        ut += ["💼 Lekeporteføljen vises ikke, fordi en kurs mangler.", ""]
-    if indeks:
-        ut += [f"📈 Hele børsen i dag: {pst(endring(indeks, 1))}"]
-    if dagens:
-        ut += [f"Best: {max(dagens)[1]} ({pst(max(dagens)[0])}). Svakest: {min(dagens)[1]} ({pst(min(dagens)[0])}).", ""]
-    o, forklaring = ORD[dag.toordinal() % len(ORD)]
-    ut += [f"📚 Dagens ord: {o}", forklaring, "", "Én dag sier lite. Dette er øving med lekepenger, ikke råd om å kjøpe eller selge. Utbytte og gebyrer er ikke regnet med."]
+        ut.append("💼 Lekeporteføljen vises ikke, fordi en kurs mangler.")
+    ut += ["", "📰 Nytt fra selskapene siden børsen stengte sist", *f.vis_meldinger(ms), ""]
+    ut += f.vis_regnskap(regnskap, dag, len(liste["aksjer"]))
+    o, forklaring = velg_ord(dag, ms, uvanlige, regnskap)
+    ut += ["", f"📚 {o}: {forklaring}", "", "Øving med lekepenger, ikke råd om å kjøpe eller selge. Utbytte og gebyrer er ikke regnet med."]
     return dag, "\n".join(ut)
 
-def send(tekst):
-    token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
-    data = urllib.parse.urlencode({"chat_id": chat, "text": tekst}).encode()
-    try:
-        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=20) as r:
-            assert json.load(r)["ok"]
-    except urllib.error.HTTPError as e:
-        sys.exit(f"Telegram svarte med feil {e.code}")
-    except Exception as e:
-        sys.exit(f"Fikk ikke sendt til Telegram ({type(e).__name__})")
-
 def main():
-    ra = os.environ.get("OSLO_LISTE") or (pathlib.Path(__file__).parent / "oslo_liste.json").read_text()
-    liste, serier = json.loads(ra), {}
+    na = dt.datetime.now(f.OSLO)
+    if "--send" in sys.argv and "--alltid" not in sys.argv and f.stengt(na.date()):
+        print("Oslo Børs er stengt i dag, sender ingenting.")
+        return
+    if f.valgt_ventetid(sys.argv):
+        f.vent_til(f.valgt_ventetid(sys.argv))
+        na = dt.datetime.now(f.OSLO)
+    liste, serier = f.les_liste(), {}
     for a in liste["aksjer"]:
         try:
-            serier[a["symbol"]] = hent(a["symbol"])
+            serier[a["symbol"]] = f.hent(a["symbol"])
         except RuntimeError as e:
             print("Mangler kurs:", str(e).split(":")[-1].strip(), file=sys.stderr)
     if not serier:
         sys.exit("Fikk ingen kurser, sender ingenting.")
     try:
-        indeks = hent(INDEKS)
+        indeks = f.hent(INDEKS)
     except RuntimeError:
         indeks = None
-    dag, tekst = lag(liste, serier, indeks)
+    dag, tekst = lag(liste, serier, indeks, f.meldinger(liste, f.forrige_slutt(na), na), f.neste_regnskap(liste, na.date()))
     if "--send" not in sys.argv:
         print(tekst)
-    elif dag != dt.datetime.now(OSLO).date() and "--alltid" not in sys.argv:
+    elif dag != na.date() and "--alltid" not in sys.argv:
         print("Ingen handel på Oslo Børs i dag, sender ingenting.")
     else:
-        send(tekst)
+        f.send(tekst)
         print("Rapporten er sendt.")
 
 if __name__ == "__main__":
